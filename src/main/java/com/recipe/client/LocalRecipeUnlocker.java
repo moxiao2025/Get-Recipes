@@ -22,6 +22,7 @@ import net.minecraft.util.Util;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.world.item.crafting.GetRecipesLocalLoader;
 import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.item.crafting.display.RecipeDisplay;
@@ -713,10 +714,16 @@ public final class LocalRecipeUnlocker {
 	}
 
 	/**
-	 * 粗签名用的组件哈希：清洗 custom_data 中的 ViaVersion 翻译噪声键后计算。
+	 * 组件哈希：忽略"语义上等价于没有组件"的内容后计算。
+	 * <ul>
+	 *   <li>默认值的 {@code minecraft:tooltip_display}：26.4 服务器下发配方产物时
+	 *       会把它补全为 {@link TooltipDisplay#DEFAULT}，而客户端本地解析的产物没有该组件，
+	 *       若不忽略，同一配方在服务器/本地两侧的产物 token 永远不同（表现为配方书出现两条）；</li>
+	 *   <li>{@code cleanViaNoise} 为 true 时额外清洗 custom_data 中的 ViaVersion 翻译噪声。</li>
+	 * </ul>
 	 * 清洗后无任何组件则返回空串（与"无组件"等价）。
 	 */
-	private static String sanitizedComponentHash(final DataComponentPatch components) {
+	private static String sanitizedComponentHash(final DataComponentPatch components, final boolean cleanViaNoise) {
 		if (components.size() == 0) {
 			return "";
 		}
@@ -727,10 +734,14 @@ public final class LocalRecipeUnlocker {
 			);
 			Object raw = kv.getValue();
 			// 26.1/26.2 的 patch 值为 Optional（empty 表示删除组件），26.3 起为原始组件值
+			Object value = raw instanceof Optional<?> optional ? optional.orElse(null) : raw;
+			if ("minecraft:tooltip_display".equals(keyName) && isNeutralTooltipDisplay(value)) {
+				continue;
+			}
 			String valueText = raw instanceof Optional<?> optional
 				? optional.map(String::valueOf).orElse("removed")
 				: String.valueOf(raw);
-			if ("minecraft:custom_data".equals(keyName)) {
+			if (cleanViaNoise && "minecraft:custom_data".equals(keyName)) {
 				valueText = VIA_CUSTOM_DATA_NOISE.matcher(valueText).replaceAll("");
 				if ("{}".equals(valueText.trim())) {
 					continue;
@@ -739,6 +750,22 @@ public final class LocalRecipeUnlocker {
 			sb.append(keyName).append('=').append(valueText).append(';');
 		}
 		return sb.length() == 0 ? "" : Integer.toHexString(sb.toString().hashCode());
+	}
+
+	/**
+	 * 判断 TooltipDisplay 是否"语义中性"（不改变任何展示行为）。
+	 * 26.4 的 {@link TooltipDisplay#DEFAULT} 是 splitLines=true，而服务端网络下发的
+	 * 默认值却是 splitLines=false，两者 equals 不相等；但都不隐藏 tooltip、不隐藏任何组件，
+	 * 对物品的实际表现没有任何影响，因此统一视为"无组件"。
+	 */
+	private static boolean isNeutralTooltipDisplay(final Object value) {
+		if (value == null) {
+			return true;
+		}
+		if (!(value instanceof TooltipDisplay display)) {
+			return false;
+		}
+		return !display.hideTooltip() && display.hiddenComponents().isEmpty();
 	}
 
 	/**
@@ -825,12 +852,12 @@ public final class LocalRecipeUnlocker {
 			}
 			// 非空组件必须参与身份：部分服务端用原版物品 + custom_data 伪装自定义物品，
 			// 若忽略组件会与本地同基础物品的原版配方误合并。
-			// 粗签名例外：清洗 ViaVersion 协议翻译注入的 custom_data 噪声键
+			// 但"网络往返自动补全的默认组件"必须剔除（如 26.4 服务端下发的产物带默认
+			// tooltip_display，客户端本地解析没有），否则同一配方两侧永远无法匹配。
+			// 粗签名额外清洗 ViaVersion 协议翻译注入的 custom_data 噪声键
 			// （Damage、"VV|Protocol*"），清洗后为空则该组件不参与身份。
-			String componentHash = coarse
-				? sanitizedComponentHash(stack.components())
-				: (stack.components().size() > 0 ? Integer.toHexString(stack.components().toString().hashCode()) : null);
-			if (componentHash != null && !componentHash.isEmpty()) {
+			String componentHash = sanitizedComponentHash(stack.components(), coarse);
+			if (!componentHash.isEmpty()) {
 				token += "@" + componentHash;
 			}
 			tokens.add(token);
